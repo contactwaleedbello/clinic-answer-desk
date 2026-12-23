@@ -1,0 +1,247 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// People and sign-in
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  fullName     String   @map("full_name")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  sessions    Session[]
+  resetTokens PasswordResetToken[]
+  roles       UserRole[]
+  payments    Payment[]
+
+  @@map("users")
+}
+
+// Holds who is signed in, never what they may see.
+model Session {
+  id        String   @id @default(uuid()) @db.Uuid
+  tokenHash String   @unique @map("token_hash")
+  userId    String   @map("user_id") @db.Uuid
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  userId    String    @map("user_id") @db.Uuid
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+// Shared counters. In-memory counters do not work across serverless instances.
+model RateLimit {
+  key         String   @id
+  count       Int
+  windowEndAt DateTime @map("window_end_at") @db.Timestamptz(3)
+
+  @@map("rate_limits")
+}
+
+// Role-based access. Permissions belong to roles, never to users.
+
+model Role {
+  key  String @id
+  name String
+
+  permissions RolePermission[]
+  users       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  key         String @id
+  description String
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleKey       String @map("role_key")
+  permissionKey String @map("permission_key")
+
+  role       Role       @relation(fields: [roleKey], references: [key], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionKey], references: [key], onDelete: Cascade)
+
+  @@id([roleKey, permissionKey])
+  @@map("role_permissions")
+}
+
+// Deleting a row here ends that access on the next request.
+model UserRole {
+  userId     String   @map("user_id") @db.Uuid
+  roleKey    String   @map("role_key")
+  assignedAt DateTime @default(now()) @map("assigned_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleKey], references: [key], onDelete: Restrict)
+
+  @@id([userId, roleKey])
+  @@map("user_roles")
+}
+
+// Money, in kobo
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  REFUNDED
+}
+
+enum AttemptStatus {
+  STARTED
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id          String        @id @default(uuid()) @db.Uuid
+  patientId   String        @map("patient_id") @db.Uuid
+  description String
+  amountKobo  Int           @map("amount_kobo")
+  status      PaymentStatus @default(PENDING)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  patient  User             @relation(fields: [patientId], references: [id], onDelete: Restrict)
+  attempts PaymentAttempt[]
+
+  @@index([patientId])
+  @@map("payments")
+}
+
+model PaymentAttempt {
+  id            String        @id @default(uuid()) @db.Uuid
+  paymentId     String        @map("payment_id") @db.Uuid
+  reference     String        @unique
+  status        AttemptStatus @default(STARTED)
+  failureReason String?       @map("failure_reason")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([paymentId])
+  @@map("payment_attempts")
+}
+
+// Knowledge
+
+enum CardStatus {
+  UNCONFIRMED
+  CONFIRMED
+}
+
+model Card {
+  id                 String     @id @default(uuid()) @db.Uuid
+  slug               String     @unique
+  title              String
+  category           String
+  ownerName          String     @map("owner_name")
+  status             CardStatus @default(UNCONFIRMED)
+  // Empty until the owner agrees one.
+  reviewIntervalDays Int?       @map("review_interval_days")
+  sourceTimestamp    DateTime   @map("source_timestamp") @db.Timestamptz(3)
+  content            String
+  sampleQuestions    String[]   @map("sample_questions")
+  visibility         String[]
+  ingestedAt         DateTime   @default(now()) @map("ingested_at") @db.Timestamptz(3)
+
+  chunks Chunk[]
+
+  @@map("cards")
+}
+
+model Chunk {
+  id         String                     @id @default(uuid()) @db.Uuid
+  cardId     String                     @map("card_id") @db.Uuid
+  position   Int
+  content    String
+  // Copied from the card, because the search runs against chunks.
+  visibility String[]
+  embedding  Unsupported("vector(768)")
+
+  card Card @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  @@unique([cardId, position])
+  @@map("chunks")
+}
+
+// Audit
+
+enum QuestionOutcome {
+  ANSWERED
+  REFUSED
+}
+
+// No foreign keys: the log must outlive the users and chunks it describes.
+model QuestionLog {
+  id        String          @id @default(uuid()) @db.Uuid
+  userId    String          @map("user_id") @db.Uuid
+  userEmail String          @map("user_email")
+  roleKeys  String[]        @map("role_keys")
+  question  String
+  outcome   QuestionOutcome
+  askedAt   DateTime        @default(now()) @map("asked_at") @db.Timestamptz(3)
+
+  chunks QuestionLogChunk[]
+
+  @@index([userId, askedAt])
+  @@index([askedAt])
+  @@map("question_logs")
+}
+
+model QuestionLogChunk {
+  questionLogId String @map("question_log_id") @db.Uuid
+  rank          Int
+  chunkId       String @map("chunk_id") @db.Uuid
+  cardSlug      String @map("card_slug")
+  chunkPosition Int    @map("chunk_position")
+  distance      Float
+
+  log QuestionLog @relation(fields: [questionLogId], references: [id], onDelete: Restrict)
+
+  @@id([questionLogId, rank])
+  @@map("question_log_chunks")
+}
+
+enum AccessAction {
+  ROLE_GRANTED
+  ROLE_REVOKED
+}
+
+// Records when access changed. The revocation timing is measured from here.
+model AccessEvent {
+  id           String       @id @default(uuid()) @db.Uuid
+  action       AccessAction
+  targetUserId String       @map("target_user_id") @db.Uuid
+  roleKey      String       @map("role_key")
+  actorUserId  String       @map("actor_user_id") @db.Uuid
+  occurredAt   DateTime     @default(now()) @map("occurred_at") @db.Timestamptz(3)
+
+  @@index([targetUserId, occurredAt])
+  @@map("access_events")
+}
