@@ -24,3 +24,8 @@ Do not reuse the class values.
 
 ## Honesty
 The readme never claims something that does not work yet.
+
+## Branches and merging
+Each guide stage has its own branch, listed in `docs/schedule.md`.
+Push and merge only when the stage is met and the checks in that file pass.
+Always use a merge commit. Never squash, force push or change a commit date.
